@@ -1,0 +1,12 @@
+# Configuración local y credenciales
+.env
+.htpasswd
+.htpasswd.tmp
+# Código de terceros descargado por los scripts
+nut-docker/nut/
+sd-tools/cache/
+sd-tools/mnt/
+sd-tools/backup-*/
+# Salidas de las pruebas
+vulkan-diagnostico/prueba-larga-*.txt
+*.log

@@ -1,0 +1,79 @@
+Parche para blawar/nut (commit b4b9377): autenticación HTTP Basic configurable por
+variables de entorno NUT_USER / NUT_PASS. Si no se definen, el servidor queda abierto como en el original.
+Autor: Pau Olivé. Licencia: GPL-3.0, la misma que nut (es una obra derivada).
+
+diff --git a/Server/__init__.py b/Server/__init__.py
+index 3673a91..17f3b1e 100644
+--- a/Server/__init__.py
++++ b/Server/__init__.py
+@@ -12,6 +12,7 @@ from nut import Print
+ import urllib
+ from nut import Watcher
+ import base64
++import hmac
+ from urllib.parse import urlparse
+ from urllib.parse import parse_qs
+ import collections
+@@ -243,6 +244,26 @@ def Response401(request, response):
+ 	response.headers['WWW-Authenticate'] = 'Basic realm=\"Nut\"'
+ 	response.write('401')
+ 
++def checkBasicAuth(handler):
++	# Credenciales inyectadas por entorno (docker-compose: NUT_USER / NUT_PASS).
++	# Si no se definen, el servidor queda abierto (comportamiento original).
++	user = os.environ.get('NUT_USER')
++	password = os.environ.get('NUT_PASS')
++	if not user and not password:
++		return True
++
++	auth = handler.headers.get('Authorization')
++	if not auth or not auth.startswith('Basic '):
++		return False
++	try:
++		decoded = base64.b64decode(auth.split(' ', 1)[1]).decode('utf-8')
++		u, _, p = decoded.partition(':')
++		# Comparación en tiempo constante para no filtrar la contraseña por tiempos
++		return (hmac.compare_digest(u.encode(), (user or '').encode())
++		        and hmac.compare_digest(p.encode(), (password or '').encode()))
++	except BaseException:
++		return False
++
+ def route(request, response, verb='get'):
+ 	try:
+ 		if len(request.bits) > 0 and request.bits[0] in mappings:
+@@ -268,15 +289,8 @@ class NutHandler(http.server.BaseHTTPRequestHandler):
+ 			request.setHead(True)
+ 			response.setHead(True)
+ 
+-			#if self.headers['Authorization'] is None:
+-			#	return Response401(request, response)
+-
+-			#id, password = base64.b64decode(self.headers['Authorization'].split(' ')[1]).decode().split(':')
+-
+-			#request.user = Users.auth(id, password, self.client_address[0])
+-
+-			#if not request.user:
+-			#	return Response401(request, response)
++			if not checkBasicAuth(self):
++				return Response401(request, response)
+ 
+ 			try:
+ 				if len(request.bits) > 0 and request.bits[0] in mappings:
+@@ -292,15 +306,8 @@ class NutHandler(http.server.BaseHTTPRequestHandler):
+ 	def do(self, verb='get'):
+ 		request = NutRequest(self)
+ 		with NutResponse(self) as response:
+-			#if self.headers['Authorization'] is None:
+-			#	return Response401(request, response)
+-
+-			#id, password = base64.b64decode(self.headers['Authorization'].split(' ')[1]).decode().split(':')
+-
+-			#request.user = Users.auth(id, password, self.client_address[0])
+-
+-			#if not request.user:
+-			#	return Response401(request, response)
++			if not checkBasicAuth(self):
++				return Response401(request, response)
+ 
+ 			try:
+ 				if not route(request, response, verb):

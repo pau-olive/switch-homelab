@@ -1,0 +1,12 @@
+# Servidores relay publicos de switch-lan-play (puerto UDP)
+# Cambiar con: ./lanplay-ctl.sh servidor <host:puerto>
+# Lista de septiembre de 2026: los relays públicos aparecen y desaparecen, compruébalos antes.
+switch.lan-play.com:11451        # oficial (FR) - el que mas gente tiene  [por defecto]
+switch.servegame.com:11451       # DE
+jadelabe.com:11451               # ES
+es1.acorsahostinges.de:11451     # ES
+lanplay.reboot.ms:11451          # FR
+layer8.fail:11451                # DE
+lan.nonny.horse:11451            # FI
+games.initlab.org:11451          # BG
+mario-kart-8.tk:11453            # dedicado Mario Kart 8

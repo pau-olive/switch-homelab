@@ -1,0 +1,23 @@
+# Nut (blawar/nut) como servidor headless para Tinfoil/DBI, con login HTTP Basic.
+# El código de nut se descarga y parchea con ./instalar.sh en ./nut (no se incluye en este repo).
+services:
+  nut:
+    build: ./nut
+    image: nut-server:local
+    container_name: nut
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    # Sin GUI: -s escanea las carpetas de conf/nut.conf, -S arranca el servidor,
+    # -m interfaz de escucha, -p puerto
+    entrypoint: ["python", "/app/nut.py"]
+    command: ["-s", "-S", "-m", "0.0.0.0", "-p", "9000"]
+    environment:
+      NUT_USER: "${NUT_USER:-}"
+      NUT_PASS: "${NUT_PASS:-}"
+    ports:
+      - "${NUT_PORT:-9000}:9000"
+    volumes:
+      # Código + conf/nut.conf + titledb persistente
+      - ./nut:/app
+      # Juegos en solo lectura: el servidor solo los lista y los sirve
+      - "${ROM_DIR:?define ROM_DIR en .env}:/switch:ro"

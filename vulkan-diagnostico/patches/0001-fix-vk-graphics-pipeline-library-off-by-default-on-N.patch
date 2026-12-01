@@ -1,0 +1,129 @@
+From 31759c9f3dac00b71dbb6e4a11c7f143b1215e5e Mon Sep 17 00:00:00 2001
+From: Pau Olivé <pau-olive@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 23:28:11 +0100
+Subject: [PATCH 1/2] fix(vk): graphics pipeline library off by default on
+ NVIDIA's proprietary driver (#206, #22, #13)
+
+On an RTX 3070 with driver 621.14 (Windows 11) the game froze every 5-20 minutes of free roam: Windows logged
+nvlddmkm Xid 13 "Graphics SM Warp Exception: Illegal Instruction Encoding" on most SMs at once, then event 153
+(channel reset), and the fence never completed (no device loss reported). The draw differed from run to run.
+Three runs with GPL hung after 5, 12 and 14 minutes; with MKW_GPL=0 the same route ran 32 minutes at 60 fps
+(1% low ~50) with no fence give-up and no nvlddmkm event. GPL is now off on VK_DRIVER_ID_NVIDIA_PROPRIETARY unless
+MKW_GPL=1; MKW_GPL=0 still forces it off everywhere.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/gfx/vk/device/vk.h        |  5 +++--
+ runtime/gfx/vk/device/vk_caps.c   | 29 +++++++++++++++++++++++------
+ runtime/gfx/vk/device/vk_device.c |  5 +++--
+ 3 files changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/runtime/gfx/vk/device/vk.h b/runtime/gfx/vk/device/vk.h
+index 6bd965c..dd319e9 100644
+--- a/runtime/gfx/vk/device/vk.h
++++ b/runtime/gfx/vk/device/vk.h
+@@ -73,7 +73,7 @@ void vk_caps_features(VkPhysicalDeviceFeatures *f);   // before vkCreateDevice (
+ // Before vkCreateDevice, with the driver's graphics pipeline library feature and properties: sets vk_caps.gpl,
+ // 1 = enable the extensions (VK_KHR_pipeline_library, VK_EXT_graphics_pipeline_library) and the feature.
+ int vk_caps_gpl(const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT *f,
+-                const VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT *p);
++                const VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT *p, VkDriverId driver);
+ void vk_caps_init(VkCtx *c);                          // after it: pretend limits, fallbacks, the boot report
+ 
+ VkCtx *vk_ctx(void);                        // NULL until vk_init() succeeded
+@@ -435,7 +435,8 @@ uint32_t vk_crumb_op(VkCommandBuffer cb, const char *what, uint32_t w, uint32_t
+ // MKW_GPU_CRUMBS_DRAW=1 (off by default: two marks per draw): each draw marked with its program keys (fs NULL for
+ // none), so a loss names the program, not only the pass.
+ void vk_crumb_draw(VkCommandBuffer cb, const uint8_t *vs, const uint8_t *fs);
+-void vk_crumbs_report(void);     // at a device loss (vk_exec_recent_log), once
++void vk_crumbs_report(void);
++void vk_crumbs_peek(void);     // at a device loss (vk_exec_recent_log), once
+ VkFormat vk_texture_view_format(const VkTexImage *img, VkFormat want);   // a target view's format the image allows
+ const VkTexImage *vk_texture_get(const tex_t *t);   // created and made current; NULL for BUFFER or unmapped formats
+ // A texture slot; a slot whose texture was finalized follows the live texture at the same storage (hle_nvn.c).
+diff --git a/runtime/gfx/vk/device/vk_caps.c b/runtime/gfx/vk/device/vk_caps.c
+index 572106c..a81db71 100644
+--- a/runtime/gfx/vk/device/vk_caps.c
++++ b/runtime/gfx/vk/device/vk_caps.c
+@@ -6,8 +6,8 @@
+ //   - minStorageBufferOffsetAlignment above 4 (MKW_VK_SSBO_ALIGN=<power of two> raises it): the translator computes
+ //     storage offsets from the guest address rounded down to that alignment (Ryujinx's unaligned storage path), and
+ //     vk_exec_bind.c ssbo_info binds the rounded-down address, so shader writes reach guest memory instead of a copy.
+-//   - no graphics pipeline library with fast linking (MKW_GPL=0 forces it): vk_caps.gpl = 0, the extension stays
+-//     disabled, and pipelines are built whole.
++//   - no graphics pipeline library with fast linking (MKW_GPL=0 forces it; NVIDIA's proprietary driver gets it unless
++//     MKW_GPL=1, see gpl_driver_ok): vk_caps.gpl = 0, the extension stays disabled, and pipelines are built whole.
+ //   - no 32-lane pin (no subgroupSizeControl, 32 outside min..max, or MKW_VK_SUBGROUP_PIN=0): stages run at the
+ //     device's subgroupSize (SPIR-V 1.3 without a required size) while the shaders still assume 32 lanes (the setup
+ //     translates them once). At 64 on RADV the race differs in 1 846 pixels of 3.7 M (sg-0, 10/11/2026).
+@@ -26,7 +26,8 @@
+ 
+ VkCaps vk_caps = {.float64 = 1, .sg_size = 32};
+ static int f64_supported;
+-static VkBool32 gpl_lib, gpl_fast;   // the driver's graphicsPipelineLibrary (feature), ...FastLinking (property)
++static VkBool32 gpl_lib, gpl_fast;
++static int gpl_nv_off;   // GPL left off by default on NVIDIA's proprietary driver (gpl_driver_ok)   // the driver's graphicsPipelineLibrary (feature), ...FastLinking (property)
+ 
+ static uint32_t env_u32(const char *name, uint32_t def) {
+     const char *e = cfg_get(name);
+@@ -39,11 +40,26 @@ void vk_caps_features(VkPhysicalDeviceFeatures *f) {
+     vk_caps.float64 = f->shaderFloat64;
+ }
+ 
++// NVIDIA's proprietary driver (621.14 on an RTX 3070, Windows 11, 13/11/2026) ran fast-linked pipelines into
++// "Graphics SM Warp Exception: Illegal Instruction Encoding" on most SMs at once, every 5-20 minutes of free roam, a
++// different program each time: the GPU stopped mid-frame, nvlddmkm logged Xid 13 and then event 153 (the channel reset)
++// and, the device not being reported lost, the game froze on a fence (#206's signature; #22 and #13 look like the same
++// family). Three runs with GPL hung after 5, 12 and 14 minutes; with MKW_GPL=0 the same route ran 32 minutes at 60 fps
++// with no fault. So on that driver GPL is off unless MKW_GPL=1 asks for it; the pipeline cache and the prewarm keep
++// the draws that would wait for a whole pipeline few.
++static int gpl_driver_ok(VkDriverId id) {
++    const char *e = cfg_get("MKW_GPL");
++    if (e && *e) return strcmp(e, "0") != 0;
++    return id != VK_DRIVER_ID_NVIDIA_PROPRIETARY;
++}
++
+ int vk_caps_gpl(const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT *f,
+-                const VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT *p) {
++                const VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT *p, VkDriverId driver) {
+     gpl_lib = f->graphicsPipelineLibrary;
+     gpl_fast = p->graphicsPipelineLibraryFastLinking;
+-    vk_caps.gpl = gpl_lib && gpl_fast && cfg_bool("MKW_GPL");
++    gpl_nv_off = gpl_lib && gpl_fast && driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY && !gpl_driver_ok(driver) &&
++                 !cfg_get("MKW_GPL");
++    vk_caps.gpl = gpl_lib && gpl_fast && gpl_driver_ok(driver);
+     return vk_caps.gpl;
+ }
+ 
+@@ -127,7 +143,8 @@ void vk_caps_init(VkCtx *c) {
+            depth_ok(p, VK_FORMAT_D24_UNORM_S8_UINT), depth_ok(p, VK_FORMAT_X8_D24_UNORM_PACK32), depth_ok(p, VK_FORMAT_D32_SFLOAT),
+            depth_ok(p, VK_FORMAT_D32_SFLOAT_S8_UINT));
+     rt_log("vk caps: gpl %s fast-link %s (graphicsPipelineLibrary %u%s)", vk_caps.gpl ? "yes" : "no",
+-           gpl_fast ? "yes" : "no", (unsigned)gpl_lib, gpl_lib && gpl_fast && !vk_caps.gpl ? ", off by MKW_GPL=0" : "");
++           gpl_fast ? "yes" : "no", (unsigned)gpl_lib, gpl_nv_off ? ", off on NVIDIA's driver: MKW_GPL=1 turns it on"
++           : gpl_lib && gpl_fast && !vk_caps.gpl ? ", off by MKW_GPL=0" : "");
+     rt_log("vk caps: fallbacks: float64 %s, storage buffers %s %u, subgroup pin %u on stages %#x, device subgroup %u",
+            vk_caps.float64 ? "native" : "softfloat64", vk_caps.sbuf_align ? "rounded down to" : "exact, alignment",
+            (unsigned)l->minStorageBufferOffsetAlignment, want, (unsigned)vk_caps.sg_pin_stages, sg.subgroupSize);
+diff --git a/runtime/gfx/vk/device/vk_device.c b/runtime/gfx/vk/device/vk_device.c
+index 872bd3b..08f3dd2 100644
+--- a/runtime/gfx/vk/device/vk_device.c
++++ b/runtime/gfx/vk/device/vk_device.c
+@@ -352,11 +352,12 @@ static int create_device(void) {
+     vkGetPhysicalDeviceFeatures2(g_vk.phys, &c->f2);
+     vk_caps_features(&c->f2.features);
+     if (gpl_link) {
++        VkPhysicalDeviceDriverProperties dp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+         VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gp = {
+-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT, .pNext = &dp};
+         VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &gp};
+         vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+-        if (!vk_caps_gpl(&c->gpl, &gp)) { *gpl_link = NULL; n_ext -= 2; }
++        if (!vk_caps_gpl(&c->gpl, &gp, dp.driverID)) { *gpl_link = NULL; n_ext -= 2; }
+     }
+     if (g_vk.has_mesh) {
+         // Only the two stages: the other mesh features need multiview or fragment shading rate enabled with them.
+-- 
+2.39.5
+

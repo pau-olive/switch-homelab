@@ -1,0 +1,20 @@
+services:
+  lanplay:
+    build:
+      context: .
+      args:
+        LANPLAY_VERSION: v0.2.3
+        LANPLAY_SHA256: c5944197830c9f6bb6d86db2c2d52eadb590fea257001416692e3df1f2b19e17
+    image: lan-play:0.2.3
+    container_name: lanplay
+    restart: unless-stopped
+    # Necesita la red del host y capturar paquetes: la Switch habla con este equipo como si fuera su router LAN
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      # Servidor relay público. Cambiar con ./lanplay-ctl.sh servidor <host:puerto>
+      LANPLAY_SERVER: "switch.lan-play.com:11451"
+      # Interfaz de red del host conectada a la misma LAN que la Switch
+      LANPLAY_NETIF: "${LANPLAY_NETIF:-eth0}"

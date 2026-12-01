@@ -1,0 +1,11 @@
+services:
+  dbi:
+    image: nginx:1.27-alpine
+    container_name: switch-dbi
+    restart: unless-stopped
+    ports:
+      - "${DBI_PORT:-8080}:80"
+    volumes:
+      - ./default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./.htpasswd:/etc/nginx/.htpasswd:ro
+      - "${ROM_DIR:?define ROM_DIR en .env}:/usr/share/nginx/html:ro"

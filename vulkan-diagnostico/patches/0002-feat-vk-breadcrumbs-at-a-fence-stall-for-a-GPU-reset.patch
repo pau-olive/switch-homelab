@@ -1,0 +1,68 @@
+From 0c7845b1c42ba96cc81f5ae069899b415f07a346 Mon Sep 17 00:00:00 2001
+From: Pau Olivé <pau-olive@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 23:28:11 +0100
+Subject: [PATCH 2/2] feat(vk): breadcrumbs at a fence stall, for a GPU reset
+ the driver does not report as a device loss
+
+NVIDIA's Windows driver can reset the channel (nvlddmkm event 153) and keep the device alive, so the device-loss
+report with the breadcrumbs never comes and the log ends at the fence give-ups. stall_log now logs the marks as they
+stand when the GPU sits behind what was queued and nothing is building, and once the marks between the last finished
+and the last started one (with gpu_crumbs_draw = 1, the draws and their programs).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/gfx/vk/device/vk_sync.c |  1 +
+ runtime/gfx/vk/diag/vk_crumbs.c | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/runtime/gfx/vk/device/vk_sync.c b/runtime/gfx/vk/device/vk_sync.c
+index ab487ae..f716b55 100644
+--- a/runtime/gfx/vk/device/vk_sync.c
++++ b/runtime/gfx/vk/device/vk_sync.c
+@@ -673,6 +673,7 @@ static void stall_log(uint64_t value, uint64_t waited_ns, uint64_t res, uint64_t
+            (unsigned long long)value, (double)waited_ns / 1e6, (unsigned long long)res, (unsigned long long)iss,
+            (unsigned long long)vk_sync_fence_queued(), (unsigned long long)gpu, (unsigned long long)dn,
+            __atomic_load_n(&pend_n, __ATOMIC_ACQUIRE), sub, comp, inflight, building);
++    if (gpu < vk_sync_fence_queued() && !building) vk_crumbs_peek();
+ }
+ 
+ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
+diff --git a/runtime/gfx/vk/diag/vk_crumbs.c b/runtime/gfx/vk/diag/vk_crumbs.c
+index e5392de..9cc7017 100644
+--- a/runtime/gfx/vk/diag/vk_crumbs.c
++++ b/runtime/gfx/vk/diag/vk_crumbs.c
+@@ -208,3 +208,31 @@ void vk_crumbs_report(void) {
+         rt_log("vk:   %s: last finished %s", what[k], b);
+     }
+ }
++
++// A fence wait that gave up while the GPU sat behind what was queued (vk_sync.c stall_log): the marks as they stand,
++// without a device loss. NVIDIA's Windows driver may reset the channel (nvlddmkm event 153) and keep the device
++// "alive", so the loss report never comes; the marker words are host-coherent and can be read at any time.
++void vk_crumbs_peek(void) {
++    static int n;
++    if (!active || set_checkpoint || __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) > 12) return;
++    static const char *const what[2] = {"upload batches", "replay passes and dispatches"};
++    rt_log("vk: GPU breadcrumbs at a stall (%u marks made)", __atomic_load_n(&seq, __ATOMIC_RELAXED));
++    for (int k = 0; k < 2; k++) {
++        char a[256], b[256];
++        describe(words[2 * k], a, sizeof a);
++        describe(words[2 * k + 1], b, sizeof b);
++        rt_log("vk:   %s: last started %s", what[k], a);
++        rt_log("vk:   %s: last finished %s", what[k], b);
++    }
++    static int listed;
++    uint32_t fin = words[3], st = words[2];
++    if (!listed && st > fin && st - fin <= 400) {
++        listed = 1;
++        rt_log("vk:   the %u marks after the last finished one (the hang is in one of them):", st - fin);
++        for (uint32_t id = fin + 1; id <= st; id++) {
++            char a[256];
++            describe(id, a, sizeof a);
++            rt_log("vk:     %s", a);
++        }
++    }
++}
+-- 
+2.39.5
+
